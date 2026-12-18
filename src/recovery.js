@@ -1,7 +1,7 @@
 import { applyTransaction, ReplayRequiredError } from './local-db.js'
 import { replayTransactions } from './replay.js'
 
-async function withDatabaseLock(localDB, run) {
+export async function withDatabaseLock(localDB, run) {
    const locks = globalThis.navigator?.locks
    if (!locks?.request) throw new Error('Recovery requires the Web Locks API')
 

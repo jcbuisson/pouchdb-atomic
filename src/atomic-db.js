@@ -2,7 +2,7 @@ import PouchDB from 'pouchdb-browser'
 import { createJournal } from './journal.js'
 import { createLocalDB } from './local-db.js'
 import { createTransaction, sealTransaction } from './transaction.js'
-import { commitTransaction, observeJournal, rebuild as rebuildLocalDB } from './recovery.js'
+import { commitTransaction, observeJournal, rebuild as rebuildLocalDB, withDatabaseLock } from './recovery.js'
 
 export class AtomicDB {
    #pouch
@@ -10,6 +10,7 @@ export class AtomicDB {
    #localDB
    #startup
    #closing
+   #destroying = false
    #observationError
    #commits = new Set()
 
@@ -112,15 +113,36 @@ export class AtomicDB {
       return this.#closing
    }
 
+   /**
+    * Permanently delete the local view and journal. Call instead of close().
+    * Deletion of the two databases is sequential and cannot be rolled back.
+    * @returns {Promise<void>}
+    */
+   destroy() {
+      if (this.#destroying) return this.#closing
+      if (this.#closing) return Promise.reject(new Error('AtomicDB is closed'))
+      this.#destroying = true
+      this.#closing = this.#shutdown()
+      return this.#closing
+   }
+
    async #shutdown() {
+      let destroyed = false
       try {
          // Startup errors already reach ready(). Cleanup must still run.
          const observer = await this.#startup?.catch(() => undefined)
          await observer?.cancel()
          await Promise.allSettled(this.#commits)
+         if (this.#destroying) {
+            await withDatabaseLock(this.#localDB, async () => {
+               await this.#localDB.delete()
+               await this.#pouch.destroy()
+               destroyed = true
+            })
+         }
       } finally {
          this.#localDB.close()
-         await this.#pouch.close()
+         if (!destroyed) await this.#pouch.close()
       }
    }
 }

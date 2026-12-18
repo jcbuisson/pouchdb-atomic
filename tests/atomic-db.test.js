@@ -309,3 +309,65 @@ it('close waits for reconstruction and prevents subsequent rebuilds', async () =
    expect(await localDB.documents.get('a')).toEqual({ _id: 'a' })
    await expect(db.rebuild()).rejects.toThrow(/closed/)
 })
+
+it('destroy removes both local databases and leaves a replicated peer intact', async () => {
+   const peer = new PouchDB(crypto.randomUUID())
+   try {
+      const { transactionId } = await db.put({ _id: 'horse' })
+      await pouch.replicate.to(peer)
+      const originalId = await pouch.id()
+      const originalPeerEntry = await peer.get(transactionId)
+      const before = await indexedDB.databases()
+      const localNames = before.filter(database => database.name.includes(name)).map(database => database.name)
+      expect(localNames).toHaveLength(2)
+
+      await Promise.all([db.destroy(), db.destroy(), db.close()])
+      const remaining = await indexedDB.databases()
+      expect(remaining.filter(database => localNames.includes(database.name))).toEqual([])
+      expect(await peer.get(transactionId)).toEqual(originalPeerEntry)
+      await expect(db.ready()).rejects.toThrow(/closed/)
+      await expect(db.put({ _id: 'new' })).rejects.toThrow(/closed/)
+
+      db = new AtomicDB(name)
+      pouch = new PouchDB(name)
+      expect(await pouch.id()).not.toBe(originalId)
+      expect(await db.get('horse')).toBeUndefined()
+   } finally {
+      await peer.destroy()
+   }
+})
+
+it('destroy waits for a queued commit before deleting its databases', async () => {
+   await db.ready()
+   let release
+   const gate = new Promise(resolve => { release = resolve })
+   let queued
+   const waiting = new Promise(resolve => { queued = resolve })
+   navigator.locks.request.mockImplementationOnce((key, options, run) => {
+      queued()
+      return gate.then(run)
+   })
+   const write = db.put({ _id: 'a' })
+   await waiting
+   const deleting = db.destroy()
+   release()
+   await expect(write).resolves.toMatchObject({ status: 'applied' })
+   await deleting
+   expect((await indexedDB.databases()).some(database => database.name.includes(name))).toBe(false)
+})
+
+it('destroy works after failed startup without recovering the journal', async () => {
+   await append('a', 1)
+   await localDB.metadata.put({ key: 'checkpoint', journalId: 'stale', value: 1 })
+   await expect(db.ready()).rejects.toThrow(/checkpoint mismatch/)
+   await db.destroy()
+   expect((await indexedDB.databases()).some(database => database.name.includes(name))).toBe(false)
+})
+
+it('a closed handle cannot destroy the database', async () => {
+   await db.put({ _id: 'a' })
+   await db.close()
+   await expect(db.destroy()).rejects.toThrow(/closed/)
+   db = new AtomicDB(name)
+   expect(await db.get('a')).toEqual({ _id: 'a' })
+})
