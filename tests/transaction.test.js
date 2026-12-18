@@ -1,13 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createTransactionBuilder } from '../src/transaction.js'
+import { createTransaction, finalizeTransaction } from '../src/transaction.js'
 
-describe('createTransactionBuilder', () => {
+describe('createTransaction', () => {
   it('builds a serializable version 1 entry in call order', () => {
-    const { tx, finish } = createTransactionBuilder('client')
+    const tx = createTransaction('client')
     tx.put({ _id: 'horse', weight: 500 })
     tx.update('horse', { weight: 520 })
     tx.delete('horse')
-    const entry = finish(42)
+    const entry = finalizeTransaction(tx, 42)
     expect(entry).toEqual({
       _id: expect.stringMatching(/^tx:/),
       type: 'transaction',
@@ -26,15 +26,15 @@ describe('createTransactionBuilder', () => {
 
   it('assigns independent IDs even with identical inputs', () => {
     function build() {
-      const { tx, finish } = createTransactionBuilder('client')
+      const tx = createTransaction('client')
       tx.delete('x')
-      return finish(1)
+      return finalizeTransaction(tx, 1)
     }
     expect(build()._id).not.toBe(build()._id)
   })
 
   it('captures nested values at each call and leaves caller data mutable', () => {
-    const { tx, finish } = createTransactionBuilder('client')
+    const tx = createTransaction('client')
     const tags = ['a']
     const doc = { _id: 'x', nested: { tags } }
     tx.put(doc)
@@ -42,43 +42,43 @@ describe('createTransactionBuilder', () => {
     tags.push('b')
     tx.update('x', { tags })
     tags.push('c')
-    const entry = finish(1)
+    const entry = finalizeTransaction(tx, 1)
     tags.push('d')
     expect(entry.operations[0]).toEqual({ op: 'put', id: 'x', data: { nested: { tags: ['a'] } } })
     expect(entry.operations[1].data.tags).toEqual(['a', 'b'])
   })
 
   it('freezes the full result and closes the builder', () => {
-    const { tx, finish } = createTransactionBuilder('client')
+    const tx = createTransaction('client')
     tx.put({ _id: 'x', items: [{ n: 1 }] })
-    const entry = finish(1)
+    const entry = finalizeTransaction(tx, 1)
     expect(() => { entry.clock = 2 }).toThrow(TypeError)
     expect(() => entry.operations.pop()).toThrow(TypeError)
     expect(() => { entry.operations[0].data.items[0].n++ }).toThrow(TypeError)
     expect(() => tx.delete('x')).toThrow(/finished/)
-    expect(() => finish(2)).toThrow(/finished/)
+    expect(() => finalizeTransaction(tx, 2)).toThrow(/finished/)
   })
 
   it('rejects empty batches and invalid final clocks', () => {
-    const { tx, finish } = createTransactionBuilder('client')
-    expect(() => finish(1)).toThrow(/operations/)
+    const tx = createTransaction('client')
+    expect(() => finalizeTransaction(tx, 1)).toThrow(/operations/)
     tx.delete('x')
-    expect(() => finish(0)).toThrow(/clock/)
+    expect(() => finalizeTransaction(tx, 0)).toThrow(/clock/)
   })
 
   it('rejects invalid inputs before appending them', () => {
-    const { tx, finish } = createTransactionBuilder('client')
+    const tx = createTransaction('client')
     expect(() => tx.put(null)).toThrow(TypeError)
     expect(() => tx.put({})).toThrow(TypeError)
     expect(() => tx.put({ _id: 'x', _rev: '1-a' })).toThrow(TypeError)
     expect(() => tx.update('x', { _id: 'y' })).toThrow(TypeError)
     expect(() => tx.update('x', { [Symbol()]: 1 })).toThrow(TypeError)
     expect(() => tx.delete('')).toThrow(TypeError)
-    expect(() => finish(1)).toThrow(/operations/)
+    expect(() => finalizeTransaction(tx, 1)).toThrow(/operations/)
   })
 
   it('does not execute getters when capturing inputs', () => {
-    const { tx } = createTransactionBuilder('client')
+    const tx = createTransaction('client')
     const get = vi.fn()
     const field = { get, enumerable: true }
     expect(() => tx.put(Object.defineProperty({}, '_id', field))).toThrow(TypeError)

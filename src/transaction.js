@@ -1,10 +1,5 @@
 import { validateTransaction } from './validation.js'
-
-function deepFreeze(value) {
-  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return
-  for (const child of Object.values(value)) deepFreeze(child)
-  Object.freeze(value)
-}
+import { deepFreeze } from './utils.js'
 
 // Preserve descriptors until validation so copying cannot hide invalid fields.
 function putOperation(document) {
@@ -21,13 +16,13 @@ function putOperation(document) {
   return { op: 'put', id: id.value, data: Object.defineProperties({}, fields) }
 }
 
+const pending = new WeakMap()
+
 /**
- * Pass only tx to the application callback. Supply the reserved Lamport clock
- * when finishing the batch under the database lock.
+ * Create the operation interface passed to an atomic callback.
  * @param {string} clientId
- * @returns {{tx: {put: Function, update: Function, delete: Function}, finish: Function}}
  */
-export function createTransactionBuilder(clientId) {
+export function createTransaction(clientId) {
   const header = {
     _id: 'tx:' + crypto.randomUUID(),
     type: 'transaction',
@@ -57,13 +52,17 @@ export function createTransactionBuilder(clientId) {
     }
   }
 
-  function finish(clock) {
-    if (Object.isFrozen(operations)) throw new Error('Transaction already finished')
-    const transaction = { ...header, clock, operations }
-    validateTransaction(transaction)
-    deepFreeze(transaction)
-    return transaction
-  }
+  pending.set(tx, { header, operations })
+  return tx
+}
 
-  return { tx, finish }
+/** @internal Used only by the journal when saving a transaction. */
+export function finalizeTransaction(tx, clock) {
+  const state = pending.get(tx)
+  if (!state) throw new TypeError('Unknown or already finished transaction')
+  const document = { ...state.header, clock, operations: state.operations }
+  validateTransaction(document)
+  deepFreeze(document)
+  pending.delete(tx)
+  return document
 }
