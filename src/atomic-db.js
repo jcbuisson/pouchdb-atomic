@@ -1,6 +1,7 @@
 import PouchDB from 'pouchdb-browser'
 import { createJournal } from './journal.js'
 import { createLocalDB } from './local-db.js'
+import { compileSelector } from './query.js'
 import { createTransaction, sealTransaction } from './transaction.js'
 import { commitTransaction, observeJournal, rebuild as rebuildLocalDB, withDatabaseLock } from './recovery.js'
 
@@ -64,6 +65,18 @@ export class AtomicDB {
       if (typeof id !== 'string' || !id.trim()) throw new TypeError('Invalid document ID')
       await this.ready()
       return this.#localDB.documents.get(id)
+   }
+
+   /**
+    * Return documents matching every top-level scalar equality in selector.
+    * An empty selector matches all documents. Results are in primary key order.
+    * @param {{selector: Record<string, string | number | boolean | null>}} query
+    * @returns {Promise<object[]>}
+    */
+   async find(query) {
+      const matches = compileSelector(query)
+      await this.ready()
+      return this.#localDB.documents.filter(matches).toArray()
    }
 
    /**

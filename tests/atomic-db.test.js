@@ -371,3 +371,55 @@ it('a closed handle cannot destroy the database', async () => {
    db = new AtomicDB(name)
    expect(await db.get('a')).toEqual({ _id: 'a' })
 })
+
+it('find waits for recovery and returns matching logical documents in ID order', async () => {
+   const tx = createTransaction('writer')
+   tx.put({ _id: 'c', type: 'horse', active: true })
+   tx.put({ _id: 'b', type: 'stable', active: true })
+   tx.put({ _id: 'a', type: 'horse', active: false })
+   await createJournal(pouch).saveTransactionDocument(tx, 1)
+   expect(await db.find({ selector: { type: 'horse' } })).toEqual([
+      { _id: 'a', type: 'horse', active: false },
+      { _id: 'c', type: 'horse', active: true }
+   ])
+   expect(await db.find({ selector: { type: 'horse', active: false } })).toEqual([
+      { _id: 'a', type: 'horse', active: false }
+   ])
+   expect(await db.find({ selector: {} })).toHaveLength(3)
+   expect(await db.find({ selector: { type: 'pony' } })).toEqual([])
+})
+
+it('find distinguishes missing fields, nulls and scalar types', async () => {
+   await db.atomic(tx => {
+      tx.put({ _id: 'a', value: null })
+      tx.put({ _id: 'b' })
+      tx.put({ _id: 'c', value: 0 })
+      tx.put({ _id: 'd', value: '0' })
+   })
+   expect(await db.find({ selector: { value: null } })).toEqual([{ _id: 'a', value: null }])
+   expect(await db.find({ selector: { value: 0 } })).toEqual([{ _id: 'c', value: 0 }])
+})
+
+it('find captures the selector at call time and returns detached data', async () => {
+   await db.put({ _id: 'a', tags: ['pony'] })
+   const selector = { _id: 'a' }
+   const pending = db.find({ selector })
+   selector._id = 'b'
+   const [result] = await pending
+   result.tags.push('other')
+   expect(await db.get('a')).toEqual({ _id: 'a', tags: ['pony'] })
+})
+
+it.each([
+   null, {}, { selector: [] }, { selector: null }, { selector: {}, limit: 1 },
+   { selector: { $or: [] } }, { selector: { weight: { $gt: 500 } } },
+   { selector: { 'details.weight': 500 } }, { selector: { tags: ['pony'] } },
+   { selector: { weight: NaN } }, { selector: { weight: undefined } }
+])('find rejects invalid or unsupported query %# even on an empty database', async query => {
+   await expect(db.find(query)).rejects.toThrow(TypeError)
+})
+
+it('find rejects reads after close', async () => {
+   await db.close()
+   await expect(db.find({ selector: {} })).rejects.toThrow(/closed/)
+})
