@@ -19,6 +19,37 @@ export async function recover(localDB, journal) {
    return withDatabaseLock(localDB, () => recoverLocked(localDB, journal))
 }
 
+/** Commit a recorded batch without nesting Web Lock requests. */
+export function commitTransaction(localDB, journal, tx) {
+   return withDatabaseLock(localDB, async () => {
+      await recoverLocked(localDB, journal)
+      const current = await localDB.metadata.get('clock')
+      const clock = (current?.value ?? 0) + 1
+      if (!Number.isSafeInteger(clock)) throw new RangeError('Lamport clock overflow')
+      await localDB.metadata.put({ key: 'clock', value: clock })
+
+      const { _id: transactionId } = await journal.saveTransactionDocument(tx, clock)
+      let outcome
+      try {
+         await recoverLocked(localDB, journal)
+         outcome = await localDB.appliedTransactions.get(transactionId)
+         if (!outcome) throw new Error('Missing local transaction outcome')
+      } catch (cause) {
+         throw Object.assign(new Error('Transaction persisted but local processing is pending', { cause }), {
+            transactionId, status: 'pending'
+         })
+      }
+
+      if (outcome.status === 'rejected') {
+         const { reason, id, operationIndex } = outcome
+         throw Object.assign(new Error('Transaction rejected: ' + reason + ' (' + id + ')'), {
+            transactionId, status: 'rejected', reason, id, operationIndex
+         })
+      }
+      return { transactionId, status: 'applied' }
+   })
+}
+
 async function recoverLocked(localDB, journal) {
    const journalId = await journal.getId()
    const checkpoint = await localDB.metadata.get('checkpoint')

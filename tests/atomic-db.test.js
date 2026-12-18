@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createJournal } from '../src/journal.js'
+import * as storage from '../src/local-db.js'
 import { createLocalDB } from '../src/local-db.js'
 import { createTransaction } from '../src/transaction.js'
 
@@ -8,7 +9,13 @@ let AtomicDB, PouchDB, name, db, pouch, localDB
 
 beforeEach(async () => {
    vi.stubGlobal('self', globalThis)
-   vi.stubGlobal('navigator', { userAgent: navigator.userAgent, locks: { request: vi.fn((key, options, run) => run()) } })
+   let tail = Promise.resolve()
+   const request = vi.fn((key, options, run) => {
+      const result = tail.then(run)
+      tail = result.catch(() => {})
+      return result
+   })
+   vi.stubGlobal('navigator', { userAgent: navigator.userAgent, locks: { request } })
    PouchDB = (await import('pouchdb-browser')).default
    AtomicDB = (await import('../src/index.js')).AtomicDB
    name = crypto.randomUUID()
@@ -111,4 +118,141 @@ it('get rejects reads after close', async () => {
    await db.ready()
    await db.close()
    await expect(db.get('a')).rejects.toThrow(/closed/)
+})
+
+it('atomic persists one entry and resolves after all operations are visible', async () => {
+   await append('old', 8)
+   let recorded
+   const result = await db.atomic(async tx => {
+      recorded = tx
+      tx.put({ _id: 'a', weight: 500 })
+      await Promise.resolve()
+      tx.update('a', { weight: 520 })
+      tx.put({ _id: 'b' })
+      tx.delete('old')
+   })
+   expect(result.status).toBe('applied')
+   expect(await db.get('a')).toEqual({ _id: 'a', weight: 520 })
+   expect(await db.get('b')).toEqual({ _id: 'b' })
+   expect(await db.get('old')).toBeUndefined()
+   const entry = await pouch.get(result.transactionId)
+   expect(entry.clock).toBe(9)
+   expect(entry.operations).toHaveLength(4)
+   expect(entry.clientId).toBe(await pouch.id())
+   expect((await pouch.info()).doc_count).toBe(2)
+   expect(() => recorded.delete('a')).toThrow(/finished/)
+})
+
+it('does not append on callback failure or an empty batch', async () => {
+   const failure = new Error('Aborted by caller')
+   await expect(db.atomic(async tx => {
+      tx.put({ _id: 'a' })
+      throw failure
+   })).rejects.toBe(failure)
+   await expect(db.atomic(() => {})).rejects.toThrow(/operations/)
+   expect((await pouch.info()).doc_count).toBe(0)
+})
+
+it('reports a persisted semantic rejection with no partial changes', async () => {
+   const result = db.atomic(tx => {
+      tx.put({ _id: 'a' })
+      tx.update('missing', { weight: 500 })
+   })
+   const error = await result.catch(error => error)
+   expect(error).toMatchObject({
+      status: 'rejected', reason: 'missing-document', id: 'missing', operationIndex: 1
+   })
+   expect((await pouch.get(error.transactionId)).operations).toHaveLength(2)
+   expect(await db.get('a')).toBeUndefined()
+})
+
+it('assigns consecutive clocks to concurrent commits and keeps all edits', async () => {
+   await db.atomic(tx => tx.put({ _id: 'a' }))
+   await Promise.all(['x', 'y', 'z'].map(key => db.atomic(tx => tx.update('a', { [key]: true }))))
+   const { transactions } = await createJournal(pouch).getChanges()
+   expect(transactions.map(tx => tx.clock)).toEqual([1, 2, 3, 4])
+   expect(await db.get('a')).toEqual({ _id: 'a', x: true, y: true, z: true })
+})
+
+it('reports a pending ID on a post-append failure and recovers without resubmitting', async () => {
+   await db.ready()
+   const cause = new Error('Storage unavailable')
+   const apply = vi.spyOn(storage, 'applyTransaction').mockRejectedValueOnce(cause)
+   try {
+      const error = await db.atomic(tx => tx.put({ _id: 'a' })).catch(error => error)
+      expect(error).toMatchObject({ status: 'pending', cause })
+      expect((await pouch.get(error.transactionId)).clock).toBe(1)
+      await vi.waitFor(async () => expect(await db.get('a')).toEqual({ _id: 'a' }))
+      expect((await pouch.info()).doc_count).toBe(1)
+   } finally {
+      apply.mockRestore()
+   }
+})
+
+it('refuses clock overflow before appending', async () => {
+   await db.ready()
+   await localDB.metadata.put({ key: 'clock', value: Number.MAX_SAFE_INTEGER })
+   await expect(db.atomic(tx => tx.delete('a'))).rejects.toThrow(/overflow/)
+   expect((await pouch.info()).doc_count).toBe(0)
+})
+
+it('close waits for a commit already queued for the database lock', async () => {
+   await db.ready()
+   let release
+   const gate = new Promise(resolve => { release = resolve })
+   let queued
+   const waiting = new Promise(resolve => { queued = resolve })
+   navigator.locks.request.mockImplementationOnce((key, options, run) => {
+      queued()
+      return gate.then(run)
+   })
+   const write = db.atomic(tx => tx.put({ _id: 'a' }))
+   await waiting
+   const closing = db.close()
+   release()
+   await Promise.all([write, closing])
+   expect(await localDB.documents.get('a')).toEqual({ _id: 'a' })
+   await expect(db.atomic(tx => tx.delete('a'))).rejects.toThrow(/closed/)
+})
+
+it('records each single-document write as one atomic journal entry', async () => {
+   const put = await db.put({ _id: 'horse', name: 'Ponpon', weight: 500 })
+   const update = await db.update('horse', { weight: 520 })
+   expect(await db.get('horse')).toEqual({ _id: 'horse', name: 'Ponpon', weight: 520 })
+   const remove = await db.remove('horse')
+   expect(await db.get('horse')).toBeUndefined()
+
+   const { transactions } = await createJournal(pouch).getChanges()
+   expect([put, update, remove]).toEqual(transactions.map(entry => ({
+      status: 'applied', transactionId: entry._id
+   })))
+   expect(transactions.map(entry => entry.operations)).toEqual([
+      [{ op: 'put', id: 'horse', data: { name: 'Ponpon', weight: 500 } }],
+      [{ op: 'update', id: 'horse', data: { weight: 520 } }],
+      [{ op: 'delete', id: 'horse' }]
+   ])
+})
+
+it('put replaces existing fields and remove tolerates repeated deletion', async () => {
+   await db.put({ _id: 'a', old: true })
+   await db.put({ _id: 'a', weight: 500 })
+   expect(await db.get('a')).toEqual({ _id: 'a', weight: 500 })
+   await db.remove('a')
+   await expect(db.remove('a')).resolves.toMatchObject({ status: 'applied' })
+   expect(await db.get('a')).toBeUndefined()
+})
+
+it('update reports the persisted rejection for a missing document', async () => {
+   await expect(db.update('missing', { weight: 520 })).rejects.toMatchObject({
+      transactionId: expect.stringMatching(/^tx:/),
+      status: 'rejected', reason: 'missing-document', id: 'missing', operationIndex: 0
+   })
+   expect(await db.get('missing')).toBeUndefined()
+})
+
+it('rejects invalid single-document writes before persistence', async () => {
+   await expect(db.put({ weight: 500 })).rejects.toThrow(TypeError)
+   await expect(db.update('a', { _id: 'b' })).rejects.toThrow(TypeError)
+   await expect(db.remove('')).rejects.toThrow(TypeError)
+   expect((await pouch.info()).doc_count).toBe(0)
 })

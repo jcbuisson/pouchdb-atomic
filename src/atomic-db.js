@@ -1,7 +1,8 @@
 import PouchDB from 'pouchdb-browser'
 import { createJournal } from './journal.js'
 import { createLocalDB } from './local-db.js'
-import { observeJournal } from './recovery.js'
+import { createTransaction, sealTransaction } from './transaction.js'
+import { commitTransaction, observeJournal } from './recovery.js'
 
 export class AtomicDB {
    #pouch
@@ -10,6 +11,7 @@ export class AtomicDB {
    #startup
    #closing
    #observationError
+   #commits = new Set()
 
    /** @param {string} name Local database name */
    constructor(name) {
@@ -42,6 +44,47 @@ export class AtomicDB {
       return this.#localDB.documents.get(id)
    }
 
+   /**
+    * Record operations outside the lock and resolve after local application.
+    * @param {(tx: ReturnType<typeof createTransaction>) => void | Promise<void>} callback
+    * @returns {Promise<{transactionId: string, status: string}>}
+    */
+   async atomic(callback) {
+      if (typeof callback !== 'function') throw new TypeError('Expected a transaction callback')
+      await this.ready()
+      const tx = createTransaction(await this.#journal.getId())
+      if (this.#closing) throw new Error('AtomicDB is closed')
+      try {
+         const result = callback(tx)
+         if (result?.then) await result
+      } finally {
+         sealTransaction(tx)
+      }
+      if (this.#closing) throw new Error('AtomicDB is closed')
+      const commit = commitTransaction(this.#localDB, this.#journal, tx)
+      this.#commits.add(commit)
+      try {
+         return await commit
+      } finally {
+         this.#commits.delete(commit)
+      }
+   }
+
+   /** Create or replace a logical document. */
+   put(document) {
+      return this.atomic(tx => tx.put(document))
+   }
+
+   /** Shallowly merge changes into an existing document. */
+   update(id, changes) {
+      return this.atomic(tx => tx.update(id, changes))
+   }
+
+   /** Delete a logical document if it exists. */
+   remove(id) {
+      return this.atomic(tx => tx.delete(id))
+   }
+
    /** Stop observation and release both handles without deleting stored data. */
    close() {
       this.#closing ??= this.#shutdown()
@@ -53,6 +96,7 @@ export class AtomicDB {
          // Startup errors already reach ready(). Cleanup must still run.
          const observer = await this.#startup?.catch(() => undefined)
          await observer?.cancel()
+         await Promise.allSettled(this.#commits)
       } finally {
          this.#localDB.close()
          await this.#pouch.close()

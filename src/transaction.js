@@ -31,9 +31,10 @@ export function createTransaction(clientId) {
       timestamp: Date.now()
    }
    const operations = []
+   let sealed = false
 
    function append(operation) {
-      if (Object.isFrozen(operations)) throw new Error('Transaction already finished')
+      if (sealed) throw new Error('Transaction already finished')
       // Validate before structuredClone can invoke getters or discard fields.
       // The real clock is allocated after the callback.
       validateTransaction({ ...header, clock: 1, operations: [operation] })
@@ -52,8 +53,13 @@ export function createTransaction(clientId) {
       }
    }
 
-   pending.set(tx, { header, operations })
+   pending.set(tx, { header, operations, seal() { sealed = true } })
    return tx
+}
+
+/** @internal End callback recording before waiting for the database lock. */
+export function sealTransaction(tx) {
+   pending.get(tx).seal()
 }
 
 /** @internal Used only by the journal when saving a transaction. */
@@ -63,6 +69,7 @@ export function finalizeTransaction(tx, clock) {
    const document = { ...state.header, clock, operations: state.operations }
    validateTransaction(document)
    deepFreeze(document)
+   state.seal()
    pending.delete(tx)
    return document
 }
