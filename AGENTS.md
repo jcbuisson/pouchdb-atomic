@@ -26,6 +26,7 @@ The human developer remains responsible for architecture, design decisions, and 
 - Do not modify unrelated code.
 - Do not introduce new dependencies without approval.
 - Do not refactor existing code without approval.
+- use tab length of 3
 
 ## Implementation cycle
 
