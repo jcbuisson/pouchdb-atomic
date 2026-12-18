@@ -1,5 +1,6 @@
 import Dexie from 'dexie'
 import { evaluateOperations } from './operations.js'
+import { compareTransactionOrder } from './ordering.js'
 import { validateTransaction } from './validation.js'
 
 /**
@@ -35,7 +36,7 @@ export async function applyTransaction(localDB, transaction) {
 
       const [logicalClock, lastOrder] = await metadata.bulkGet(['clock', 'lastOrder'])
       const last = lastOrder?.value
-      if (last && (clock < last.clock || (clock === last.clock && _id < last._id))) {
+      if (last && compareTransactionOrder(transaction, last) < 0) {
          throw new Error('Earlier transaction requires replay: ' + _id)
       }
 

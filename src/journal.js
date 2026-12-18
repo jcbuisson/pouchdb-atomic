@@ -61,5 +61,14 @@ export function createJournal(pouch) {
       return { transactions, lastSeq }
    }
 
-   return { saveTransactionDocument, getTransactionDocument, getChanges }
+   function getId() {
+      return pouch.id()
+   }
+
+   // Notifications only. Recovery reads and validates the actual batch.
+   function watchChanges(since) {
+      return pouch.changes({ since, live: true, return_docs: false })
+   }
+
+   return { saveTransactionDocument, getTransactionDocument, getChanges, getId, watchChanges }
 }
