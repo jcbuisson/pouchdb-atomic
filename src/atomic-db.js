@@ -31,6 +31,17 @@ export class AtomicDB {
       if (this.#observationError) throw this.#observationError
    }
 
+   /**
+    * Read the current logical document by ID.
+    * @param {string} id
+    * @returns {Promise<object | undefined>} The document or undefined if absent.
+    */
+   async get(id) {
+      if (typeof id !== 'string' || !id.trim()) throw new TypeError('Invalid document ID')
+      await this.ready()
+      return this.#localDB.documents.get(id)
+   }
+
    /** Stop observation and release both handles without deleting stored data. */
    close() {
       this.#closing ??= this.#shutdown()

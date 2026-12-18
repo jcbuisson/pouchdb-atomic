@@ -86,3 +86,29 @@ it('requires a nonempty local name', () => {
    expect(() => new AtomicDB(' ')).toThrow(TypeError)
    expect(() => new AtomicDB('https://example.com/db')).toThrow(TypeError)
 })
+
+it('get waits for recovery and returns a detached logical document without journal metadata', async () => {
+   const tx = createTransaction('writer')
+   tx.put({ _id: 'horse:123', details: { weight: 500 } })
+   await createJournal(pouch).saveTransactionDocument(tx, 1)
+
+   const horse = await db.get('horse:123')
+   expect(horse).toEqual({ _id: 'horse:123', details: { weight: 500 } })
+   horse.details.weight = 520
+   expect((await db.get('horse:123')).details.weight).toBe(500)
+})
+
+it('get returns undefined for missing documents', async () => {
+   expect(await db.get('missing')).toBeUndefined()
+})
+
+it('get rejects blank IDs and object queries', async () => {
+   await expect(db.get('  ')).rejects.toThrow(TypeError)
+   await expect(db.get({ _id: 'a' })).rejects.toThrow(TypeError)
+})
+
+it('get rejects reads after close', async () => {
+   await db.ready()
+   await db.close()
+   await expect(db.get('a')).rejects.toThrow(/closed/)
+})
