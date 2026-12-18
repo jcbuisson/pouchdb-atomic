@@ -338,3 +338,46 @@ it('leaves entries arriving after the rebuild scan for the next recovery', async
    await recover(localDB, journal)
    expect(await localDB.documents.count()).toBe(2)
 })
+
+it('reconsiders a rejected update on late creation without reacquiring the lock', async () => {
+   const update = await append(2, tx => tx.update('a', { weight: 520 }))
+   await recover(localDB, journal)
+   expect((await localDB.appliedTransactions.get(update._id)).status).toBe('rejected')
+   await append(1, tx => tx.put({ _id: 'a', weight: 500 }))
+   navigator.locks.request.mockClear()
+   await recover(localDB, journal)
+   expect(navigator.locks.request).toHaveBeenCalledTimes(1)
+   expect(await localDB.documents.get('a')).toEqual({ _id: 'a', weight: 520 })
+   expect((await localDB.appliedTransactions.get(update._id)).status).toBe('applied')
+})
+
+it('keeps the newer full scan checkpoint when a late entry interrupts a batch', async () => {
+   await append(2, tx => tx.put({ _id: 'a', weight: 500 }))
+   await recover(localDB, journal)
+   await append(1, tx => tx.put({ _id: 'a', weight: 400 }))
+   await append(3, tx => tx.update('a', { weight: 520 }))
+   const scan = journal.getChanges
+   const changes = vi.spyOn(journal, 'getChanges').mockImplementationOnce(async since => {
+      const batch = await scan(since)
+      await append(4, tx => tx.update('a', { weight: 540 }))
+      return batch
+   })
+   await recover(localDB, journal)
+   expect(changes).toHaveBeenNthCalledWith(2, 0)
+   expect(await localDB.documents.get('a')).toEqual({ _id: 'a', weight: 540 })
+   expect(await localDB.appliedTransactions.count()).toBe(4)
+   expect((await localDB.metadata.get('checkpoint')).value).toBe((await pouch.info()).update_seq)
+})
+
+it('retries a failed automatic rebuild from the previous checkpoint', async () => {
+   await append(2, tx => tx.update('a', { weight: 520 }))
+   await recover(localDB, journal)
+   const before = await localDB.metadata.get('checkpoint')
+   await append(1, tx => tx.put({ _id: 'a' }))
+   const scan = journal.getChanges
+   vi.spyOn(journal, 'getChanges').mockImplementationOnce(scan).mockRejectedValueOnce(new Error('Scan failed'))
+   await expect(recover(localDB, journal)).rejects.toThrow(/Scan failed/)
+   expect(await localDB.metadata.get('checkpoint')).toEqual(before)
+   await recover(localDB, journal)
+   expect(await localDB.documents.get('a')).toEqual({ _id: 'a', weight: 520 })
+})

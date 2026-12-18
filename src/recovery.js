@@ -1,4 +1,4 @@
-import { applyTransaction } from './local-db.js'
+import { applyTransaction, ReplayRequiredError } from './local-db.js'
 import { replayTransactions } from './replay.js'
 
 async function withDatabaseLock(localDB, run) {
@@ -36,7 +36,13 @@ async function recoverLocked(localDB, journal) {
 
    const { transactions, lastSeq } = await journal.getChanges(checkpoint?.value ?? 0)
    for (const transaction of transactions) {
-      await applyTransaction(localDB, transaction)
+      try {
+         await applyTransaction(localDB, transaction)
+      } catch (error) {
+         if (!(error instanceof ReplayRequiredError)) throw error
+         // The full scan supersedes this batch and owns its checkpoint.
+         return rebuildLocked(localDB, journal)
+      }
    }
 
    await localDB.metadata.put({ key: 'checkpoint', journalId, value: lastSeq })

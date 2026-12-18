@@ -20,6 +20,8 @@ export function createLocalDB(name) {
    return db
 }
 
+export class ReplayRequiredError extends Error {}
+
 /**
  * Apply one immutable journal entry in canonical order.
  * The caller owns batch checkpoints and replay of late entries.
@@ -37,7 +39,7 @@ export async function applyTransaction(localDB, transaction) {
       const [logicalClock, lastOrder] = await metadata.bulkGet(['clock', 'lastOrder'])
       const last = lastOrder?.value
       if (last && compareTransactionOrder(transaction, last) < 0) {
-         throw new Error('Earlier transaction requires replay: ' + _id)
+         throw new ReplayRequiredError('Earlier transaction requires replay: ' + _id)
       }
 
       const ids = [...new Set(operations.map(operation => operation.id))]
