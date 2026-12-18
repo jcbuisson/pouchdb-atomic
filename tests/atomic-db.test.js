@@ -423,3 +423,116 @@ it('find rejects reads after close', async () => {
    await db.close()
    await expect(db.find({ selector: {} })).rejects.toThrow(/closed/)
 })
+
+it('liveQuery recovers on first use and emits only complete matching batches', async () => {
+   await append('existing', 1)
+   const results = []
+   const error = vi.fn()
+   const horses = db.liveQuery(() => db.find({ selector: { type: 'horse' } }))
+   const subscription = horses.subscribe({ next: rows => results.push(rows.map(row => row._id)), error })
+   try {
+      await vi.waitFor(() => expect(results).toEqual([[]]))
+      await db.atomic(tx => {
+         tx.put({ _id: 'a', type: 'horse' })
+         tx.put({ _id: 'b', type: 'horse' })
+         tx.put({ _id: 'c', type: 'stable' })
+      })
+      await vi.waitFor(() => expect(results.at(-1)).toEqual(['a', 'b']))
+      await db.atomic(tx => {
+         tx.delete('a')
+         tx.delete('b')
+      })
+      await vi.waitFor(() => expect(results.at(-1)).toEqual([]))
+      expect(results.every(ids => ids.length === 0 || ids.length === 2)).toBe(true)
+      expect(error).not.toHaveBeenCalled()
+   } finally {
+      subscription.unsubscribe()
+   }
+})
+
+it('liveQuery keeps sequential reads in the same read-only transaction', async () => {
+   const { default: Dexie } = await import('dexie')
+   await db.atomic(tx => {
+      tx.put({ _id: 'a', value: 1 })
+      tx.put({ _id: 'b', value: 1 })
+   })
+   const values = []
+   const error = vi.fn()
+   const subscription = db.liveQuery(async () => {
+      const transaction = Dexie.currentTransaction
+      const a = await db.get('a')
+      const b = await db.get('b')
+      return [a.value, b.value, transaction?.mode, transaction === Dexie.currentTransaction]
+   }).subscribe({ next: pair => values.push(pair), error })
+   try {
+      await vi.waitFor(() => expect(values.at(-1)).toEqual([1, 1, 'readonly', true]))
+      await db.atomic(tx => {
+         tx.update('a', { value: 2 })
+         tx.update('b', { value: 2 })
+      })
+      await vi.waitFor(() => expect(values.at(-1)).toEqual([2, 2, 'readonly', true]))
+      expect(values.every(([a, b]) => a === b)).toBe(true)
+      expect(error).not.toHaveBeenCalled()
+   } finally {
+      subscription.unsubscribe()
+   }
+})
+
+it('unsubscribing stops further notifications without affecting other subscribers', async () => {
+   const query = db.liveQuery(() => db.get('a'))
+   const next = vi.fn()
+   const other = vi.fn()
+   const first = query.subscribe({ next })
+   const second = query.subscribe({ next: other })
+   try {
+      await vi.waitFor(() => expect(next).toHaveBeenCalledWith(undefined))
+      first.unsubscribe()
+      await db.put({ _id: 'a' })
+      await vi.waitFor(() => expect(other).toHaveBeenCalledWith({ _id: 'a' }))
+      expect(next).toHaveBeenCalledTimes(1)
+   } finally {
+      first.unsubscribe()
+      second.unsubscribe()
+   }
+})
+
+it('liveQuery forwards unsupported selector errors to the subscriber', async () => {
+   const error = vi.fn()
+   const subscription = db.liveQuery(() => db.find({ selector: { $or: [] } })).subscribe({ error })
+   try {
+      await vi.waitFor(() => expect(error).toHaveBeenCalledWith(expect.any(TypeError)))
+   } finally {
+      subscription.unsubscribe()
+   }
+})
+
+it('liveQuery never emits staged changes from a rejected transaction', async () => {
+   const snapshots = []
+   const subscription = db.liveQuery(() => db.find({ selector: {} })).subscribe({
+      next: rows => snapshots.push(rows.map(row => row._id))
+   })
+   try {
+      await vi.waitFor(() => expect(snapshots).toEqual([[]]))
+      await expect(db.atomic(tx => {
+         tx.put({ _id: 'staged' })
+         tx.update('missing', { weight: 500 })
+      })).rejects.toMatchObject({ status: 'rejected' })
+      await db.put({ _id: 'committed' })
+      await vi.waitFor(() => expect(snapshots.at(-1)).toEqual(['committed']))
+      expect(snapshots.flat()).not.toContain('staged')
+   } finally {
+      subscription.unsubscribe()
+   }
+})
+
+it('liveQuery delivers startup failure to its error handler', async () => {
+   const failure = new Error('Startup failed')
+   navigator.locks.request.mockRejectedValueOnce(failure)
+   const error = vi.fn()
+   const subscription = db.liveQuery(() => db.get('a')).subscribe({ error })
+   try {
+      await vi.waitFor(() => expect(error).toHaveBeenCalledWith(failure))
+   } finally {
+      subscription.unsubscribe()
+   }
+})

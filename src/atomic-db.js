@@ -1,3 +1,4 @@
+import Dexie, { liveQuery } from 'dexie'
 import PouchDB from 'pouchdb-browser'
 import { createJournal } from './journal.js'
 import { createLocalDB } from './local-db.js'
@@ -77,6 +78,23 @@ export class AtomicDB {
       const matches = compileSelector(query)
       await this.ready()
       return this.#localDB.documents.filter(matches).toArray()
+   }
+
+   /**
+    * Observe a read-only query in one consistent documents transaction.
+    * Keep unrelated asynchronous work outside the callback.
+    * @template T
+    * @param {() => T | Promise<T>} queryFunction
+    * @returns {import('dexie').Observable<T>}
+    */
+   liveQuery(queryFunction) {
+      if (typeof queryFunction !== 'function') throw new TypeError('Expected a query function')
+      // Startup can write checkpoints, so begin it outside Dexie's read-only query.
+      // ready() below reports startup errors to each subscriber.
+      this.ready().catch(() => {})
+      return liveQuery(() => Dexie.Promise.resolve(this.ready()).then(() =>
+         this.#localDB.transaction('r', this.#localDB.documents, async () => queryFunction())
+      ))
    }
 
    /**
