@@ -1,17 +1,17 @@
 import 'fake-indexeddb/auto'
-import { afterAll, beforeAll, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createTransaction } from '../src/transaction.js'
 import { createJournal } from '../src/journal.js'
 
 let pouch
 
-beforeAll(async () => {
+beforeEach(async () => {
   vi.stubGlobal('self', globalThis)
   const { default: PouchDB } = await import('pouchdb-browser')
   pouch = new PouchDB('journal-' + crypto.randomUUID())
 })
 
-afterAll(async () => {
+afterEach(async () => {
   await pouch?.destroy()
   vi.unstubAllGlobals()
 })
@@ -55,10 +55,10 @@ it('propagates storage failure and prevents reuse of the sealed transaction', as
   expect(put).toHaveBeenCalledTimes(1)
 })
 
-async function saveEntry() {
+async function saveEntry(clock = 5) {
   const tx = createTransaction('client')
   tx.put({ _id: 'horse', tags: ['pony'] })
-  return createJournal(pouch).saveTransactionDocument(tx, 5)
+  return createJournal(pouch).saveTransactionDocument(tx, clock)
 }
 
 it('reads a frozen logical document without changing the journal', async () => {
@@ -99,4 +99,52 @@ it('rejects deleted entries', async () => {
 
 it('rejects missing entries', async () => {
   await expect(createJournal(pouch).getTransactionDocument('tx:' + crypto.randomUUID())).rejects.toThrow()
+})
+
+it('scans from the beginning in feed order and resumes without duplicates', async () => {
+  const { getChanges } = createJournal(pouch)
+  const first = await saveEntry(9)
+  const second = await saveEntry(2)
+  const batch = await getChanges()
+  expect(batch.transactions).toEqual([first, second])
+  expect(Object.isFrozen(batch.transactions[0].operations[0].data.tags)).toBe(true)
+  expect(batch.lastSeq).toEqual((await pouch.info()).update_seq)
+
+  const third = await saveEntry(3)
+  const next = await getChanges(batch.lastSeq)
+  expect(next.transactions).toEqual([third])
+  expect(await getChanges(next.lastSeq)).toEqual({ transactions: [], lastSeq: next.lastSeq })
+})
+
+it('passes opaque checkpoints through unchanged', async () => {
+  const changes = vi.fn().mockResolvedValue({ results: [], last_seq: '7-end' })
+  const batch = await createJournal({ changes }).getChanges('4-start')
+  expect(changes).toHaveBeenCalledWith(expect.objectContaining({ since: '4-start' }))
+  expect(batch).toEqual({ transactions: [], lastSeq: '7-end' })
+})
+
+it('rejects the whole batch when a later entry is malformed', async () => {
+  await saveEntry()
+  await pouch.put({ _id: 'tx:' + crypto.randomUUID(), schemaVersion: 2 })
+  await expect(createJournal(pouch).getChanges()).rejects.toThrow(/Unsupported schemaVersion/)
+})
+
+it('detects an edit after the checkpoint', async () => {
+  const { _id } = await saveEntry()
+  const { getChanges } = createJournal(pouch)
+  const { lastSeq } = await getChanges()
+  await pouch.put({ ...await pouch.get(_id), clock: 10 })
+  await expect(getChanges(lastSeq)).rejects.toThrow(/Unexpected transaction revision/)
+})
+
+it('detects a conflicting branch in the feed', async () => {
+  const entry = await saveEntry()
+  await pouch.bulkDocs([{ ...entry, _rev: '1-abcdef', clock: 7 }], { new_edits: false })
+  await expect(createJournal(pouch).getChanges()).rejects.toThrow(/Conflicting/)
+})
+
+it('rejects tombstones in the feed', async () => {
+  const { _id } = await saveEntry()
+  await pouch.remove(await pouch.get(_id))
+  await expect(createJournal(pouch).getChanges()).rejects.toThrow(/Deleted transaction/)
 })
