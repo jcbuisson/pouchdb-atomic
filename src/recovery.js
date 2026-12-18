@@ -1,4 +1,13 @@
 import { applyTransaction } from './local-db.js'
+import { replayTransactions } from './replay.js'
+
+async function withDatabaseLock(localDB, run) {
+   const locks = globalThis.navigator?.locks
+   if (!locks?.request) throw new Error('Recovery requires the Web Locks API')
+
+   const lockName = 'pouchdb-atomic:' + localDB.name
+   return locks.request(lockName, { mode: 'exclusive' }, run)
+}
 
 /**
  * Drain one finite changes batch under a database-wide Web Lock.
@@ -7,11 +16,7 @@ import { applyTransaction } from './local-db.js'
  * @param {ReturnType<import('./journal.js').createJournal>} journal
  */
 export async function recover(localDB, journal) {
-   const locks = globalThis.navigator?.locks
-   if (!locks?.request) throw new Error('Recovery requires the Web Locks API')
-
-   const lockName = 'pouchdb-atomic:' + localDB.name
-   return locks.request(lockName, { mode: 'exclusive' }, () => recoverLocked(localDB, journal))
+   return withDatabaseLock(localDB, () => recoverLocked(localDB, journal))
 }
 
 async function recoverLocked(localDB, journal) {
@@ -35,6 +40,39 @@ async function recoverLocked(localDB, journal) {
    }
 
    await localDB.metadata.put({ key: 'checkpoint', journalId, value: lastSeq })
+}
+
+/**
+ * Rebuild the local view from the complete journal under the recovery lock.
+ * @param {import('dexie').default} localDB
+ * @param {ReturnType<import('./journal.js').createJournal>} journal
+ */
+export function rebuild(localDB, journal) {
+   return withDatabaseLock(localDB, () => rebuildLocked(localDB, journal))
+}
+
+async function rebuildLocked(localDB, journal) {
+   const journalId = await journal.getId()
+   const { transactions, lastSeq } = await journal.getChanges(0)
+   const state = replayTransactions(transactions)
+   const { documents, appliedTransactions, metadata } = localDB
+
+   await localDB.transaction('rw', documents, appliedTransactions, metadata, async () => {
+      const reserved = await metadata.get('clock')
+      const clock = Math.max(reserved?.value ?? 0, state.lastOrder?.clock ?? 0)
+
+      await documents.clear()
+      await appliedTransactions.clear()
+      await metadata.clear()
+
+      if (state.documents.size) await documents.bulkAdd([...state.documents.values()])
+      if (state.appliedTransactions.length) await appliedTransactions.bulkAdd(state.appliedTransactions)
+      await metadata.bulkAdd([
+         { key: 'clock', value: clock },
+         { key: 'lastOrder', value: state.lastOrder },
+         { key: 'checkpoint', journalId, value: lastSeq }
+      ])
+   })
 }
 
 const recoveryTails = new WeakMap()

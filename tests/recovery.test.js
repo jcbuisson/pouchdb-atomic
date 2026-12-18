@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createJournal } from '../src/journal.js'
 import { createLocalDB } from '../src/local-db.js'
-import { createRecoveryQueue, observeJournal, recover } from '../src/recovery.js'
+import { createRecoveryQueue, observeJournal, rebuild, recover } from '../src/recovery.js'
 import { createTransaction } from '../src/transaction.js'
 
 let name, pouch, journal, localDB, PouchDB
@@ -264,4 +264,77 @@ it('applies entries received through standard PouchDB replication', async () => 
       await listener.cancel()
       await remote.destroy()
    }
+})
+
+it('rebuilds in canonical order and replaces prior outcomes while preserving reservations', async () => {
+   const update = await append(2, tx => tx.update('a', { weight: 520 }))
+   await recover(localDB, journal)
+   expect((await localDB.appliedTransactions.get(update._id)).status).toBe('rejected')
+   await append(1, tx => tx.put({ _id: 'a', weight: 500 }))
+   await localDB.documents.add({ _id: 'stale' })
+   await localDB.metadata.put({ key: 'clock', value: 10 })
+
+   await rebuild(localDB, journal)
+
+   expect(navigator.locks.request).toHaveBeenLastCalledWith(
+      'pouchdb-atomic:' + localDB.name, { mode: 'exclusive' }, expect.any(Function)
+   )
+   expect(await localDB.documents.toArray()).toEqual([{ _id: 'a', weight: 520 }])
+   expect(await localDB.appliedTransactions.count()).toBe(2)
+   expect((await localDB.appliedTransactions.get(update._id)).status).toBe('applied')
+   expect((await localDB.metadata.get('clock')).value).toBe(10)
+   expect((await localDB.metadata.get('lastOrder')).value).toEqual({ clock: 2, _id: update._id })
+   expect(await localDB.metadata.get('checkpoint')).toEqual({
+      key: 'checkpoint', value: (await pouch.info()).update_seq, journalId: await pouch.id()
+   })
+})
+
+it('restores a deleted local database including rejected entries and their clocks', async () => {
+   await append(1, tx => tx.put({ _id: 'a' }))
+   const rejected = await append(7, tx => tx.update('missing', { weight: 1 }))
+   await recover(localDB, journal)
+   const before = await Promise.all(localDB.tables.map(table => table.toArray()))
+   await localDB.delete()
+   localDB = createLocalDB(name)
+   await rebuild(localDB, journal)
+   expect(await Promise.all(localDB.tables.map(table => table.toArray()))).toEqual(before)
+   expect((await localDB.appliedTransactions.get(rejected._id)).status).toBe('rejected')
+   expect((await localDB.metadata.get('clock')).value).toBe(7)
+})
+
+it('replaces stale state when rebuilding from an empty journal', async () => {
+   await localDB.documents.add({ _id: 'stale' })
+   await localDB.appliedTransactions.add({ _id: 'old' })
+   await localDB.metadata.add({ key: 'checkpoint', journalId: 'old', value: 123 })
+   await rebuild(localDB, journal)
+   expect(await localDB.documents.count()).toBe(0)
+   expect(await localDB.appliedTransactions.count()).toBe(0)
+   expect((await localDB.metadata.get('lastOrder')).value).toBeNull()
+   expect((await localDB.metadata.get('checkpoint')).journalId).toBe(await pouch.id())
+})
+
+it('rolls back all three tables if rebuilding fails during metadata writes', async () => {
+   await append(1, tx => tx.put({ _id: 'a' }))
+   await recover(localDB, journal)
+   const before = await Promise.all(localDB.tables.map(table => table.toArray()))
+   await append(2, tx => tx.delete('a'))
+   localDB.metadata.hook('creating', key => {
+      if (key === 'checkpoint') throw new Error('Checkpoint failed')
+   })
+   await expect(rebuild(localDB, journal)).rejects.toThrow(/Checkpoint failed/)
+   expect(await Promise.all(localDB.tables.map(table => table.toArray()))).toEqual(before)
+})
+
+it('leaves entries arriving after the rebuild scan for the next recovery', async () => {
+   await append(1, tx => tx.put({ _id: 'a' }))
+   const scan = journal.getChanges
+   vi.spyOn(journal, 'getChanges').mockImplementationOnce(async since => {
+      const batch = await scan(since)
+      await append(2, tx => tx.put({ _id: 'b' }))
+      return batch
+   })
+   await rebuild(localDB, journal)
+   expect(await localDB.documents.count()).toBe(1)
+   await recover(localDB, journal)
+   expect(await localDB.documents.count()).toBe(2)
 })
