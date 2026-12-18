@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createJournal } from '../src/journal.js'
 import { createLocalDB } from '../src/local-db.js'
 import { recover } from '../src/recovery.js'
+import { replayTransactions } from '../src/replay.js'
 import { createTransaction } from '../src/transaction.js'
 
 let left, right
@@ -121,3 +122,79 @@ it('reconsiders a rejected update after replication and remains stable on repeat
    expect(await state(left)).toEqual(result)
    expect(await state(right)).toEqual(result)
 })
+
+// A seeded linear congruential generator keeps fixtures and delivery orders reproducible.
+function randomIntGenerator(seed) {
+   return limit => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      return Math.floor(seed / 2 ** 32 * limit)
+   }
+}
+
+function randomTransactions(randomInt) {
+   return Array.from({ length: 24 }, (_, index) => {
+      const operations = []
+      const count = 1 + randomInt(4)
+      for (let i = 0; i < count; i++) {
+         const id = 'horse:' + randomInt(5)
+         const op = ['put', 'update', 'delete'][randomInt(3)]
+         if (op === 'delete') operations.push({ op, id })
+         else operations.push({ op, id, data: { weight: 400 + randomInt(200) } })
+      }
+
+      // Three offline clients share each clock. IDs and timestamps must also be deterministic.
+      const suffix = index.toString(16).padStart(12, '0')
+      return {
+         _id: 'tx:00000000-0000-4000-8000-' + suffix,
+         type: 'transaction',
+         schemaVersion: 1,
+         clientId: 'client-' + index % 3,
+         clock: 1 + Math.floor(index / 3),
+         timestamp: 1700000000000 + index,
+         operations
+      }
+   })
+}
+
+function shuffle(entries, randomInt) {
+   const order = [...entries]
+   for (let i = order.length - 1; i > 0; i--) {
+      const j = randomInt(i + 1)
+      const temp = order[i]
+      order[i] = order[j]
+      order[j] = temp
+   }
+   return order
+}
+
+async function deliverInBatches(replica, entries, randomInt) {
+   let offset = 0
+   while (offset < entries.length) {
+      const batch = entries.slice(offset, offset + 1 + randomInt(6))
+      const results = await replica.pouch.bulkDocs(structuredClone(batch))
+      expect(results.every(row => row.ok)).toBe(true)
+      await recover(replica.localDB, replica.journal)
+      offset += batch.length
+   }
+}
+
+it.each([1, 7, 42, 101, 333, 987, 2026, 4096, 65537, 123456789])(
+   'converges across shuffled journal batches with seed %i',
+   async seed => {
+      const randomInt = randomIntGenerator(seed)
+      const entries = randomTransactions(randomInt)
+      const first = shuffle(entries, randomInt)
+      const second = shuffle(entries, randomInt)
+      expect(first).not.toEqual(second)
+
+      await deliverInBatches(left, first, randomInt)
+      await deliverInBatches(right, second, randomInt)
+
+      const actual = await state(left)
+      expect(await state(right)).toEqual(actual)
+      const expected = replayTransactions(entries)
+      expect(new Map(actual.documents.map(doc => [doc._id, doc]))).toEqual(expected.documents)
+      expect(actual.outcomes).toHaveLength(entries.length)
+      expect(actual.outcomes).toEqual(expect.arrayContaining(expected.appliedTransactions))
+   }
+)
