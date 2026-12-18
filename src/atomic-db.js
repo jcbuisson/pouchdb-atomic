@@ -2,7 +2,7 @@ import PouchDB from 'pouchdb-browser'
 import { createJournal } from './journal.js'
 import { createLocalDB } from './local-db.js'
 import { createTransaction, sealTransaction } from './transaction.js'
-import { commitTransaction, observeJournal } from './recovery.js'
+import { commitTransaction, observeJournal, rebuild as rebuildLocalDB } from './recovery.js'
 
 export class AtomicDB {
    #pouch
@@ -26,11 +26,32 @@ export class AtomicDB {
    /** Recover the local state and start one live journal observer. */
    async ready() {
       if (this.#closing) throw new Error('AtomicDB is closed')
-      this.#startup ??= observeJournal(this.#localDB, this.#journal, error => {
-         this.#observationError = error
-      })
+      this.#startup ??= this.#observe()
       await this.#startup
       if (this.#observationError) throw this.#observationError
+   }
+
+   #observe() {
+      return observeJournal(this.#localDB, this.#journal, error => {
+         this.#observationError = error
+      })
+   }
+
+   /** Reconstruct local state from the journal, even after a failed startup. */
+   async rebuild() {
+      if (this.#closing) throw new Error('AtomicDB is closed')
+      // Make ready(), close() and subsequent rebuilds wait for the new observer.
+      this.#startup = this.#restartFromJournal(this.#startup)
+      await this.#startup
+   }
+
+   async #restartFromJournal(previous) {
+      // A failed startup has no observer to cancel.
+      const observer = await previous?.catch(() => undefined)
+      await observer?.cancel()
+      await rebuildLocalDB(this.#localDB, this.#journal)
+      this.#observationError = undefined
+      return this.#observe()
    }
 
    /**

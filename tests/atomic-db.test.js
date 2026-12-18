@@ -256,3 +256,56 @@ it('rejects invalid single-document writes before persistence', async () => {
    await expect(db.remove('')).rejects.toThrow(TypeError)
    expect((await pouch.info()).doc_count).toBe(0)
 })
+
+it('rebuild repairs a failed startup and resumes live observation', async () => {
+   await append('a', 1)
+   await localDB.metadata.put({ key: 'checkpoint', journalId: 'stale', value: 99 })
+   await expect(db.ready()).rejects.toThrow(/checkpoint mismatch/)
+   await db.rebuild()
+   expect(await db.get('a')).toEqual({ _id: 'a' })
+   await append('b', 2)
+   await vi.waitFor(async () => expect(await db.get('b')).toEqual({ _id: 'b' }))
+})
+
+it('rebuild replaces stale local state without writing to the journal', async () => {
+   await append('a', 1)
+   await db.ready()
+   const before = await pouch.info()
+   await localDB.documents.clear()
+   await localDB.documents.add({ _id: 'stale' })
+   const rebuilding = db.rebuild()
+   const read = db.get('a')
+   await rebuilding
+   expect(await read).toEqual({ _id: 'a' })
+   expect(await db.get('stale')).toBeUndefined()
+   expect((await pouch.info()).update_seq).toBe(before.update_seq)
+})
+
+it('rebuild clears an earlier live recovery error', async () => {
+   await db.ready()
+   const failure = new Error('Temporary lock failure')
+   navigator.locks.request.mockRejectedValueOnce(failure)
+   await append('a', 1)
+   await vi.waitFor(async () => expect(db.ready()).rejects.toBe(failure))
+   await db.rebuild()
+   expect(await db.get('a')).toEqual({ _id: 'a' })
+})
+
+it('reports failed reconstruction and allows a later retry', async () => {
+   await append('a', 1)
+   const failure = new Error('Rebuild lock failed')
+   navigator.locks.request.mockRejectedValueOnce(failure)
+   await expect(db.rebuild()).rejects.toBe(failure)
+   await expect(db.ready()).rejects.toBe(failure)
+   await db.rebuild()
+   expect(await db.get('a')).toEqual({ _id: 'a' })
+})
+
+it('close waits for reconstruction and prevents subsequent rebuilds', async () => {
+   await append('a', 1)
+   const rebuilding = db.rebuild()
+   const closing = db.close()
+   await Promise.all([rebuilding, closing])
+   expect(await localDB.documents.get('a')).toEqual({ _id: 'a' })
+   await expect(db.rebuild()).rejects.toThrow(/closed/)
+})
