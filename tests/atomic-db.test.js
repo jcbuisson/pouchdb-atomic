@@ -536,3 +536,67 @@ it('liveQuery delivers startup failure to its error handler', async () => {
       subscription.unsubscribe()
    }
 })
+
+it('sync pushes and pulls complete journal entries through the native handle', async () => {
+   const peer = new PouchDB(crypto.randomUUID())
+   try {
+      const local = await db.put({ _id: 'local' })
+      const tx = createTransaction('peer')
+      tx.put({ _id: 'a' })
+      tx.put({ _id: 'b' })
+      const incoming = await createJournal(peer).saveTransactionDocument(tx, 2)
+      const changes = []
+      const replication = db.sync(peer)
+      replication.on('change', event => changes.push(event.direction))
+      const result = await replication
+      expect(result.push.ok).toBe(true)
+      expect(result.pull.ok).toBe(true)
+      expect(changes.sort()).toEqual(['pull', 'push'])
+      expect((await peer.get(local.transactionId)).operations).toHaveLength(1)
+      expect((await pouch.get(incoming._id)).operations).toHaveLength(2)
+      await vi.waitFor(async () => {
+         expect(await db.find({ selector: {} })).toEqual([{ _id: 'a' }, { _id: 'b' }, { _id: 'local' }])
+      })
+   } finally {
+      await peer.destroy()
+   }
+})
+
+it('live sync observes later writes in both directions and catches up after cancellation', async () => {
+   const peer = new PouchDB(crypto.randomUUID())
+   const replication = db.sync(peer, { live: true, retry: true })
+   try {
+      await db.ready()
+      const first = await db.put({ _id: 'first' })
+      await vi.waitFor(async () => expect((await peer.get(first.transactionId)).clock).toBe(1))
+      const tx = createTransaction('peer')
+      tx.put({ _id: 'second' })
+      await createJournal(peer).saveTransactionDocument(tx, 2)
+      await vi.waitFor(async () => expect(await db.get('second')).toEqual({ _id: 'second' }))
+      replication.cancel()
+      await replication
+      const offline = await db.put({ _id: 'offline' })
+      await expect(peer.get(offline.transactionId)).rejects.toMatchObject({ status: 404 })
+      await db.sync(peer)
+      expect((await peer.get(offline.transactionId)).clock).toBe(3)
+   } finally {
+      replication.cancel()
+      await replication
+      await peer.destroy()
+   }
+})
+
+it.each(['close', 'destroy'])('%s cancels live sync and leaves the peer available', async method => {
+   const peer = new PouchDB(crypto.randomUUID())
+   try {
+      await db.ready()
+      const replication = db.sync(peer, { live: true })
+      const cancel = vi.spyOn(replication, 'cancel')
+      await db[method]()
+      expect(cancel).toHaveBeenCalled()
+      expect(() => db.sync(peer)).toThrow(/closed/)
+      expect((await peer.info()).doc_count).toBe(0)
+   } finally {
+      await peer.destroy()
+   }
+})

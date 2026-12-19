@@ -15,6 +15,7 @@ export class AtomicDB {
    #destroying = false
    #observationError
    #commits = new Set()
+   #replications = new Set()
 
    /** @param {string} name Local database name */
    constructor(name) {
@@ -138,6 +139,24 @@ export class AtomicDB {
       return this.atomic(tx => tx.delete(id))
    }
 
+   /**
+    * Synchronize the journal with a PouchDB peer or CouchDB URL.
+    * The native handle reports replication progress independently of local recovery.
+    * @param {string | object} remote
+    * @param {object} [options]
+    */
+   sync(remote, options = {}) {
+      if (this.#closing) throw new Error('AtomicDB is closed')
+      // Start observation even when sync is the first call. Startup errors
+      // remain available through ready() and subsequent reads.
+      this.ready().catch(() => {})
+      const replication = this.#pouch.sync(remote, options)
+      this.#replications.add(replication)
+      const release = () => this.#replications.delete(replication)
+      replication.then(release, release)
+      return replication
+   }
+
    /** Stop observation and release both handles without deleting stored data. */
    close() {
       this.#closing ??= this.#shutdown()
@@ -160,6 +179,8 @@ export class AtomicDB {
    async #shutdown() {
       let destroyed = false
       try {
+         for (const replication of this.#replications) replication.cancel()
+         await Promise.allSettled(this.#replications)
          // Startup errors already reach ready(). Cleanup must still run.
          const observer = await this.#startup?.catch(() => undefined)
          await observer?.cancel()
